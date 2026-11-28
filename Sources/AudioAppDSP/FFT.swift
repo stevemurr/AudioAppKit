@@ -127,35 +127,29 @@ public struct FFT: ~Copyable {
     /// gives a bin magnitude of `size / 2`.
     @_noAllocation @_noLocks
     @inlinable public func forward(_ samples: UnsafePointer<Float>, into frame: borrowing SpectralFrame) {
-        FFTKernel.forward(setup, log2Size, samples, packedReal, packedImaginary, scratchReal, scratchImaginary)
         let half = size / 2
         let real = frame.realStorage, imaginary = frame.imaginaryStorage
-        // The system routine returns twice the transform, with the top bin stored where the
-        // bottom bin's (always zero) imaginary part would go.
-        real[0] = 0.5 * packedReal[0]
+        // Transformed in the frame's own storage. The system routine returns twice the transform, with the top bin
+        // stored where the bottom bin's (always zero) imaginary part would go.
+        FFTKernel.forward(setup, log2Size, samples, real, imaginary, scratchReal, scratchImaginary)
+        let top = imaginary[0]
+        FFTKernel.scale(real, 0.5, half)
+        FFTKernel.scale(imaginary, 0.5, half)
+        real[half] = 0.5 * top
         imaginary[0] = 0
-        real[half] = 0.5 * packedImaginary[0]
         imaginary[half] = 0
-        for bin in 1..<half {
-            real[bin] = 0.5 * packedReal[bin]
-            imaginary[bin] = 0.5 * packedImaginary[bin]
-        }
     }
 
-    /// Turns a spectrum back into `size` samples, undoing `forward` exactly.
+    /// Turns a spectrum back into `size` samples, undoing `forward` exactly. The frame is left as it was.
     @_noAllocation @_noLocks
     @inlinable public func inverse(_ frame: borrowing SpectralFrame, into samples: UnsafeMutablePointer<Float>) {
         let half = size / 2
         let real = frame.realStorage, imaginary = frame.imaginaryStorage
-        packedReal[0] = real[0]
+        FFTKernel.copy(real, to: packedReal, half)
+        FFTKernel.copy(imaginary, to: packedImaginary, half)
         packedImaginary[0] = real[half]
-        for bin in 1..<half {
-            packedReal[bin] = real[bin]
-            packedImaginary[bin] = imaginary[bin]
-        }
         FFTKernel.inverse(setup, log2Size, packedReal, packedImaginary, scratchReal, scratchImaginary, samples)
-        let scale = 1 / Float(size)
-        for index in 0..<size { samples[index] *= scale }
+        FFTKernel.scale(samples, 1 / Float(size), size)
     }
 }
 
@@ -175,6 +169,18 @@ public struct FFT: ~Copyable {
             vDSP_ctoz($0, 2, &packed, 1, half)
         }
         vDSP_fft_zript(setup, &packed, 1, &scratch, vDSP_Length(log2Size), FFTDirection(kFFTDirection_Forward))
+    }
+
+    /// `values *= factor`
+    @inlinable @inline(never) @_semantics("no_performance_analysis")
+    static func scale(_ values: UnsafeMutablePointer<Float>, _ factor: Float, _ count: Int) {
+        var factor = factor
+        vDSP_vsmul(values, 1, &factor, values, 1, vDSP_Length(count))
+    }
+
+    @inlinable @inline(never) @_semantics("no_performance_analysis")
+    static func copy(_ source: UnsafePointer<Float>, to target: UnsafeMutablePointer<Float>, _ count: Int) {
+        target.update(from: source, count: count)
     }
 
     @inlinable @inline(never) @_semantics("no_performance_analysis")

@@ -1,3 +1,4 @@
+import Accelerate
 import AudioAppCore
 import AudioAppDSP
 import AudioAppRealtime
@@ -30,6 +31,9 @@ public struct PeakMeter: Meter {
     @usableFromInline var holdFrames = 0
     /// Frames each channel's held peak has left before it lets go.
     @usableFromInline var holdLeft = SIMD8<Int32>(repeating: 0)
+    /// The fall over a block of `fallFrames` frames, worked out again only when the block length changes.
+    @usableFromInline var fallFrames = -1
+    @usableFromInline var fallFactor: Float = 1
 
     /// - Parameters:
     ///   - holdSeconds: how long the peak marker stays put.
@@ -42,6 +46,7 @@ public struct PeakMeter: Meter {
     public mutating func prepare(_ format: Format, maxFrames: Int) {
         sampleRate = format.sampleRate
         holdFrames = sampleRate.frames(in: holdSeconds)
+        fallFrames = -1
         current = PeakReading(level: ChannelLevels(count: format.channelCount), held: ChannelLevels(count: format.channelCount))
         holdLeft = SIMD8(repeating: 0)
     }
@@ -50,11 +55,13 @@ public struct PeakMeter: Meter {
     @inlinable public mutating func measure(_ block: AudioBlock) {
         let frames = block.frameCount
         // How far the bar falls over this block.
-        let fall = Float(exp(-fallDBPerSecond * Double(frames) / sampleRate.hertz * 0.115_129_254_649_702_28))
+        if frames != fallFrames {
+            fallFrames = frames
+            fallFactor = Float(exp(-fallDBPerSecond * Double(frames) / sampleRate.hertz * 0.115_129_254_649_702_28))
+        }
+        let fall = fallFactor
         for channel in 0..<min(block.channelCount, current.level.count) {
-            let samples = block[channel]
-            var peak: Float = 0
-            for frame in 0..<frames { peak = max(peak, abs(samples[frame])) }
+            let peak = frames > 0 ? PeakKernel.largestMagnitude(block[channel].baseAddress!, frames) : 0
             let level = max(peak, current.level.values[channel] * fall)
             current.level.values[channel] = level
             if peak >= current.held.values[channel] {
@@ -72,6 +79,18 @@ public struct PeakMeter: Meter {
         holdLeft = SIMD8(repeating: 0)
     }
 
+}
+
+/// Calls the peak meter makes into the system's vector library, marked trusted because the compiler's real-time checks
+/// cannot see into them.
+@usableFromInline enum PeakKernel {
+    /// The largest absolute value of `count` samples, at least one.
+    @inlinable @inline(never) @_semantics("no_performance_analysis")
+    static func largestMagnitude(_ samples: UnsafePointer<Float>, _ count: Int) -> Float {
+        var largest: Float = 0
+        vDSP_maxmgv(samples, 1, &largest, vDSP_Length(count))
+        return largest
+    }
 }
 
 /// Average level over a short window, per channel: closer to how loud something sounds than

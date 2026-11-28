@@ -388,6 +388,8 @@ public struct CompressorCharacter: Codable, Equatable, Sendable {
         if !coloured { dc = (0, 0, 0, 0) }
         var power = self.power, fast = self.fast, slow = self.slow
         var highest: Float = -200, deepest: Float = 0
+        // The make-up factor for the coloured path, kept while make-up and mix hold still so `exp` runs once per change.
+        var liftMakeup = Float.nan, liftMix = Float.nan, liftHeld: Float = 0
         for frame in 0..<frames {
             let l = left[frame], r = right[frame]
             let level = detector.levelDB(l, r, stereo: stereo, power: &power)
@@ -401,7 +403,12 @@ public struct CompressorCharacter: Codable, Equatable, Sendable {
                 let k = Double(min(reduction, colour.mostReductionDB)) * colour.perDecibel
                 let c2 = amount * (colour.d2 + colour.r2 * k), c3 = amount * (colour.d3 + colour.r3 * k)
                 let squeeze = exp(-Double(reduction * mix) * 0.115_129_254_649_702_28) / amplitude
-                let lift = Float(amplitude) * exp(makeup * mix * 0.115_129_255)
+                if makeup != liftMakeup || mix != liftMix {
+                    liftMakeup = makeup
+                    liftMix = mix
+                    liftHeld = Float(amplitude) * exp(makeup * mix * 0.115_129_255)
+                }
+                let lift = liftHeld
                 let v = Double(l) * squeeze
                 let s = min(max(v, -clip), clip)
                 let square = c2 * s * s
