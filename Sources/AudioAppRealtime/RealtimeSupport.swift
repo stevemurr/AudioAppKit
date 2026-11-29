@@ -24,6 +24,9 @@ public enum RealtimeMath {
 
     @inlinable @inline(never) @_semantics("no_performance_analysis")
     public static func log10(_ x: Float) -> Float { Darwin.log10f(x) }
+
+    @inlinable @inline(never) @_semantics("no_performance_analysis")
+    public static func exp(_ x: Double) -> Double { Darwin.exp(x) }
 }
 
 /// Settings for a thread that renders audio.
