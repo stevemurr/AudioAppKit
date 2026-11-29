@@ -8,16 +8,19 @@ import Darwin
 // single required dip comes out as a bell `length` samples either side of it. Live, the next samples are not there
 // yet, so the gain comes out `length - 1` samples late and what it is applied to waits as long.
 //
-// The lowest of the last `length` values is kept by a monotone deque (each value goes in once and comes out once),
-// and the window's sum is taken only while some held value in it is under 1: elsewhere the gain is 1.
+// The lowest of the last `length` values is kept by a monotone deque (each value goes in once and comes out once).
+// The window's sum is kept as it slides, on how far each held value is under 1: the Hann window is 1 - cos, so the sum
+// is a plain running sum less the real part of a running sum turned a step round the circle each sample, both
+// brought up to date in a few operations per sample, and worked out again in full once a window to stop rounding
+// gathering. While no held value in the window is under 1 both are nothing and the gain is exactly 1.
 
 /// The look-ahead dip of one stream of required gains, as the audio thread runs it. Made of pointers.
 public struct LookAheadDip: @unchecked Sendable {
     /// How many samples ahead it looks, and how wide the window it averages with.
     public let length: Int
-    /// The window over the last `length` minima, newest first: a Hann of `length + 2` points without its two ends, summing to 1.
-    let weights: UnsafeMutablePointer<Double>
-    /// The last `length` minima, a ring.
+    /// cos and sin of 2 pi (k + 1) / (length + 1), for the k-th newest value of the window.
+    let turns: UnsafeMutablePointer<Double>
+    /// How far each of the last `length` minima is under 1, a ring.
     let minima: UnsafeMutablePointer<Double>
     /// The deque: the times and values of the required gains that can still be the lowest, values rising from its front.
     let times: UnsafeMutablePointer<Int>
@@ -27,11 +30,14 @@ public struct LookAheadDip: @unchecked Sendable {
     /// - Parameter length: 1 or more; 1 passes the required gain straight through.
     public init(length: Int) {
         self.length = max(length, 1)
-        let window = Self.window(self.length)
-        weights = .allocate(capacity: self.length)
-        weights.initialize(from: window, count: self.length)
+        let step = 2 * Double.pi / Double(self.length + 1)
+        turns = .allocate(capacity: 2 * self.length)
+        for k in 0..<self.length {
+            (turns + k).initialize(to: cos(step * Double(k + 1)))
+            (turns + self.length + k).initialize(to: sin(step * Double(k + 1)))
+        }
         minima = .allocate(capacity: self.length)
-        minima.initialize(repeating: 1, count: self.length)
+        minima.initialize(repeating: 0, count: self.length)
         times = .allocate(capacity: self.length + 1)
         times.initialize(repeating: 0, count: self.length + 1)
         values = .allocate(capacity: self.length + 1)
@@ -41,7 +47,7 @@ public struct LookAheadDip: @unchecked Sendable {
     }
 
     public func free() {
-        weights.deallocate()
+        turns.deallocate()
         minima.deallocate()
         times.deallocate()
         values.deallocate()
@@ -67,7 +73,7 @@ public struct LookAheadDip: @unchecked Sendable {
     /// Nothing heard: every required gain so far 1.
     @_noAllocation @_noLocks
     public func reset() {
-        for index in 0..<length { minima[index] = 1 }
+        for index in 0..<length { minima[index] = 0 }
         state.pointee = LookAheadDipState()
     }
 
@@ -78,7 +84,14 @@ public struct LookAheadDip: @unchecked Sendable {
     @_noAllocation @_noLocks
     public func next(_ required: Double) -> Double {
         let span = length + 1
+        let c1 = turns[0], s1 = turns[length]
         var s = state.pointee
+        // Nothing required and nothing held: the gain stays exactly 1, and what is kept stays as it is.
+        if required >= 1, s.below == 0, s.count == 0 || values[s.front] >= 1 {
+            s.time += 1
+            state.pointee = s
+            return 1
+        }
         // Out of the back go the values the new one is at or under: they can no longer be the lowest.
         while s.count > 0 {
             let back = (s.front + s.count - 1) % span
@@ -94,19 +107,39 @@ public struct LookAheadDip: @unchecked Sendable {
             s.count -= 1
         }
         let lowest = min(values[s.front], 1)
-        let old = minima[s.at]
-        if old < 1 { s.below -= 1 }
-        minima[s.at] = lowest
-        if lowest < 1 { s.below += 1 }
+        let deficit = 1 - lowest, leaving = minima[s.at]
+        if leaving > 0 { s.below -= 1 }
+        minima[s.at] = deficit
+        if deficit > 0 { s.below += 1 }
         var gain = 1.0
         if s.below > 0 {
-            var sum = 0.0
-            var at = s.at
-            for index in 0..<length {
-                sum += weights[index] * minima[at]
-                at = at == 0 ? length - 1 : at - 1
+            // The running sums a step on: the newest in, everything turned a step, the oldest out.
+            s.plain += deficit - leaving
+            let real = s.real + deficit, imaginary = s.imaginary
+            s.real = real * c1 - imaginary * s1 - leaving
+            s.imaginary = real * s1 + imaginary * c1
+            s.sinceWhole += 1
+            if s.sinceWhole >= length {
+                // In full now and then, so that rounding does not gather.
+                s.sinceWhole = 0
+                var plain = 0.0, re = 0.0, im = 0.0, at = s.at
+                for k in 0..<length {
+                    let d = minima[at]
+                    plain += d
+                    re += d * turns[k]
+                    im += d * turns[length + k]
+                    at = at == 0 ? length - 1 : at - 1
+                }
+                s.plain = plain
+                s.real = re
+                s.imaginary = im
             }
-            gain = min(sum, 1)
+            gain = min(1 - (s.plain - s.real) / Double(length + 1), 1)
+        } else {
+            s.plain = 0
+            s.real = 0
+            s.imaginary = 0
+            s.sinceWhole = 0
         }
         s.at = s.at + 1 == length ? 0 : s.at + 1
         s.time += 1
@@ -147,6 +180,11 @@ struct LookAheadDipState {
     var count = 0
     /// How many of the minima in the ring are under 1.
     var below = 0
+    /// The running sums over the ring: of the deficits, and of the deficits turned round the circle (real and imaginary).
+    var plain = 0.0
+    var real = 0.0
+    var imaginary = 0.0
+    var sinceWhole = 0
 }
 
 /// Reading tables the way numpy's `interp` does: the points' x rising, held at the end values outside them, and

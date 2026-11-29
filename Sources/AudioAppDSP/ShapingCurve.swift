@@ -136,6 +136,7 @@ public struct CurveShaper: @unchecked Sendable {
     public static var stretch: Int { @_noAllocation @_noLocks get { 32 } }
     /// The half-band filter's taps.
     static var taps: Int { @_noAllocation @_noLocks get { 63 } }
+    /// The rings' length: a power of two.
     static var ring: Int { @_noAllocation @_noLocks get { 128 } }
 
     /// The half-band low-pass, `taps` of it, summing to 1.
@@ -186,14 +187,12 @@ public struct CurveShaper: @unchecked Sendable {
     /// The input `back` samples ago on a side.
     @_noAllocation @_noLocks
     @inline(__always) func past(_ side: Int, _ back: Int) -> Double {
-        let ring = Self.ring
-        return input[side * ring + ((state.pointee.time - back) % ring + ring) % ring]
+        input[side * Self.ring + ((state.pointee.time - back) & (Self.ring - 1))]
     }
 
     @_noAllocation @_noLocks
     @inline(__always) func clipPast(_ back: Int) -> Double {
-        let ring = Self.ring
-        return clips[((state.pointee.time - back) % ring + ring) % ring]
+        clips[(state.pointee.time - back) & (Self.ring - 1)]
     }
 
     /// The curve's output at twice the rate, at index `2 * (time - back) + odd`: the input raised (zeros between its
@@ -219,8 +218,8 @@ public struct CurveShaper: @unchecked Sendable {
         let ring = Self.ring
         let index = 2 * (state.pointee.time - back)
         for side in 0..<2 {
-            shaped[side * ring + ((index % ring) + ring) % ring] = raised(side, back: back, odd: false, curve)
-            shaped[side * ring + (((index + 1) % ring) + ring) % ring] = raised(side, back: back, odd: true, curve)
+            shaped[side * ring + (index & (ring - 1))] = raised(side, back: back, odd: false, curve)
+            shaped[side * ring + ((index + 1) & (ring - 1))] = raised(side, back: back, odd: true, curve)
         }
     }
 
@@ -230,7 +229,7 @@ public struct CurveShaper: @unchecked Sendable {
         let ring = Self.ring
         let newest = 2 * state.pointee.time
         var sum = 0.0
-        for tap in 0..<Self.taps { sum += filter[tap] * shaped[side * ring + (((newest - tap) % ring) + ring) % ring] }
+        for tap in 0..<Self.taps { sum += filter[tap] * shaped[side * ring + ((newest - tap) & (ring - 1))] }
         return sum
     }
 
@@ -247,9 +246,9 @@ public struct CurveShaper: @unchecked Sendable {
                      into out: UnsafeMutablePointer<Double>) {
         let ring = Self.ring
         let time = state.pointee.time
-        input[time % ring] = left
-        input[ring + time % ring] = right
-        clips[time % ring] = rho * rest
+        input[time & (ring - 1)] = left
+        input[ring + (time & (ring - 1))] = right
+        clips[time & (ring - 1)] = rho * rest
         // Which stretches act, by where their samples are on the timeline: the newest three.
         let stretch = Self.stretch
         let here = position >= 0 ? position / stretch : (position - stretch + 1) / stretch

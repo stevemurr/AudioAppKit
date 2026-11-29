@@ -1,6 +1,7 @@
 import AudioAppCore
 import AudioAppRealtime
 import Darwin
+import Foundation
 
 // A look-ahead peak catcher over N streams that sum to a mix, with program-dependent glue and colour: the mix is
 // brought under a threshold T, the dip taken off the streams that make each peak, and no sample of the output is
@@ -66,7 +67,9 @@ public final class PeakCatcherTables: @unchecked Sendable {
     public var drivesWithPressure = false
     /// The curve run at twice the rate.
     public var oversamples = true
-    /// The curve run only in the stretches where it acts.
+    /// The curve run only in the stretches where it acts; otherwise on every sample of every stream, at rest where it
+    /// takes nothing (as `heart/peaks.py` ran it: there a sum of the window's weights one rounding step under 1 put
+    /// every stream through the curve, those with no colour of their own too).
     public var gated = true
     /// What the output is multiplied by on its way out.
     public var outputScale = 1.0
@@ -300,7 +303,7 @@ public struct PeakCatcher: @unchecked Sendable {
                 ring[colourAt] = sample[2 * k]
                 ring[l + colourAt] = sample[2 * k + 1]
                 shapers[k].next(ring[colourOut], ring[l + colourOut], rho: rho, rest: rests[k], position: position + frame - (l - 1), oversamples: settings.oversamples,
-                                gated: settings.gated || share <= 0, colouring ? curve : nil, into: shaped + 2 * k)
+                                gated: settings.gated, colouring ? curve : nil, into: shaped + 2 * k)
             }
 
             // 3. The catch: each stream's gain from the split, through the table, dipped ahead; the streams held back to meet it.
@@ -370,29 +373,30 @@ extension PeakCatcher {
     /// - Parameter streams: per stream its two sides.
     /// - Returns: the output, `latency` late, as long as the streams.
     public static func render(_ streams: [[[Float]]], settings: PeakCatcherSettings, policy: [Double], rests: [Double], tables: PeakCatcherTables,
-                              lookAhead: Int = 128, lastStage: Int = 64, block: Int = 512, position: Int = 0) -> (left: [Float], right: [Float], latency: Int, counts: [PeakCatcherCounts]) {
+                              lookAhead: Int = 128, lastStage: Int = 64, block: Int = 512, position: Int = 0)
+        -> (left: [Float], right: [Float], latency: Int, counts: [PeakCatcherCounts], seconds: Double) {
         let n = streams.count, frames = streams.first?.first?.count ?? 0
         let catcher = PeakCatcher(capacity: max(n, 1), lookAhead: lookAhead, lastStage: lastStage, maxRows: tables.gainTable.rows.count)
-        let numbers = tables.numbers
         defer { catcher.free() }
+        let numbers = tables.numbers
         var left = [Float](repeating: 0, count: frames), right = [Float](repeating: 0, count: frames)
-        var planar = [Double](repeating: 0, count: 2 * max(n, 1) * block)
-        var done = 0
-        while done < frames {
-            let count = min(block, frames - done)
-            for k in 0..<n {
-                for side in 0..<2 {
-                    for frame in 0..<count { planar[(2 * k + side) * block + frame] = Double(streams[k][side][done + frame]) }
+        // Every stream's sides one after another, whole: a block is read from them `frames` apart.
+        var planar = [Double](repeating: 0, count: 2 * max(n, 1) * max(frames, 1))
+        for k in 0..<n { for side in 0..<2 { for frame in 0..<frames { planar[(2 * k + side) * frames + frame] = Double(streams[k][side][frame]) } } }
+        var seconds = 0.0
+        planar.withUnsafeBufferPointer { input in policy.withUnsafeBufferPointer { p in rests.withUnsafeBufferPointer { r in
+            left.withUnsafeMutableBufferPointer { l in right.withUnsafeMutableBufferPointer { o in
+                let began = Date()
+                var done = 0
+                while done < frames {
+                    let count = min(block, frames - done)
+                    catcher.process(input.baseAddress! + done, stride: frames, count: n, frames: count, position: position + done, settings, policy: p.baseAddress!,
+                                    rests: r.baseAddress!, tables: numbers, into: l.baseAddress! + done, o.baseAddress! + done)
+                    done += count
                 }
-            }
-            planar.withUnsafeBufferPointer { input in policy.withUnsafeBufferPointer { p in rests.withUnsafeBufferPointer { r in
-                left.withUnsafeMutableBufferPointer { l in right.withUnsafeMutableBufferPointer { o in
-                    catcher.process(input.baseAddress!, stride: block, count: n, frames: count, position: position + done, settings, policy: p.baseAddress!, rests: r.baseAddress!,
-                                    tables: numbers, into: l.baseAddress! + done, o.baseAddress! + done)
-                } }
-            } } }
-            done += count
-        }
-        return withExtendedLifetime(tables) { (left, right, catcher.latency, (0..<n).map { catcher.counts[$0] } + [catcher.counts[catcher.capacity], catcher.counts[catcher.capacity + 1]]) }
+                seconds = Date().timeIntervalSince(began)
+            } }
+        } } }
+        return withExtendedLifetime(tables) { (left, right, catcher.latency, (0..<n).map { catcher.counts[$0] } + [catcher.counts[catcher.capacity], catcher.counts[catcher.capacity + 1]], seconds) }
     }
 }
