@@ -113,7 +113,8 @@ public struct PeakCatcher: @unchecked Sendable {
     /// The catch's look-ahead (and the colour's), and the last stage's.
     public let lookAhead: Int
     public let lastStage: Int
-    let tables: PeakCatcherTableNumbers
+    /// The most rows a gain table it is run with can have.
+    public let maxRows: Int
     let split: SourceSplit
     let glue: GlueFollower
     let colourDips: UnsafeMutablePointer<LookAheadDip>
@@ -138,18 +139,16 @@ public struct PeakCatcher: @unchecked Sendable {
     public let counts: UnsafeMutablePointer<PeakCatcherCounts>
     /// The same order: the deepest reduction in dB over the last block.
     public let deepest: UnsafeMutablePointer<Double>
-    /// Whether the gain table asks for nothing of a stream that needs nothing and holds nothing.
-    let restsAtNothing: Bool
 
     /// - Parameters:
     ///   - capacity: the most streams it is run with.
     ///   - lookAhead: L, the catch's and the colour's look-ahead; `lastStage` the last stage's.
-    ///   - tables: kept by the caller for as long as this is.
-    public init(capacity: Int, lookAhead: Int = 128, lastStage: Int = 64, tables: PeakCatcherTables) {
+    ///   - maxRows: the most rows of a gain table it is run with.
+    public init(capacity: Int, lookAhead: Int = 128, lastStage: Int = 64, maxRows: Int = 4) {
         self.capacity = max(capacity, 1)
         self.lookAhead = max(lookAhead, 1)
         self.lastStage = max(lastStage, 1)
-        self.tables = tables.numbers
+        self.maxRows = max(maxRows, 1)
         let n = self.capacity, l = self.lookAhead, l2 = self.lastStage
         split = SourceSplit(capacity: n)
         glue = GlueFollower()
@@ -171,8 +170,8 @@ public struct PeakCatcher: @unchecked Sendable {
         let total = (l - 1) + CurveShaper.latency + (l - 1) + (l2 - 1)
         sharedGains = .allocate(capacity: total + 1)
         sharedGains.initialize(repeating: 0, count: total + 1)
-        held = .allocate(capacity: n * tables.gainTable.numbers.rows)
-        held.initialize(repeating: 0, count: n * tables.gainTable.numbers.rows)
+        held = .allocate(capacity: n * self.maxRows)
+        held.initialize(repeating: 0, count: n * self.maxRows)
         sample = .allocate(capacity: 2 * n)
         sample.initialize(repeating: 0, count: 2 * n)
         gains = .allocate(capacity: n)
@@ -185,8 +184,6 @@ public struct PeakCatcher: @unchecked Sendable {
         counts.initialize(repeating: PeakCatcherCounts(), count: n + 2)
         deepest = .allocate(capacity: n + 2)
         deepest.initialize(repeating: 0, count: n + 2)
-        let table = tables.gainTable.numbers
-        restsAtNothing = (0..<table.rows).allSatisfy { table.ask($0, 0) == 0 }
     }
 
     public func free() {
@@ -232,7 +229,7 @@ public struct PeakCatcher: @unchecked Sendable {
         for index in 0..<(2 * n * (l + l2)) { toCatch[index] = 0 }
         for index in 0..<(n * l2) { catchGains[index] = 1 }
         for index in 0..<(latency + 1) { sharedGains[index] = 0 }
-        for index in 0..<(n * tables.gainTable.rows) { held[index] = 0 }
+        for index in 0..<(n * maxRows) { held[index] = 0 }
         state.pointee = PeakCatcherState()
     }
 
@@ -249,16 +246,19 @@ public struct PeakCatcher: @unchecked Sendable {
     ///   - position: where on the timeline the block starts: the colour's stretches are cut on it.
     ///   - policy: per stream, how much of the colour's share it takes (0 to 1).
     ///   - rests: per stream, the clip level the colour's curve rests at: one under which none of its samples is expected to go.
+    ///   - tables: the gain table (no more than `maxRows` rows), the glue's and the curve, kept by the caller.
     @_noAllocation @_noLocks
     public func process(_ streams: UnsafePointer<Double>, stride: Int, count: Int, frames: Int, position: Int, _ settings: PeakCatcherSettings,
-                        policy: UnsafePointer<Double>, rests: UnsafePointer<Double>,
+                        policy: UnsafePointer<Double>, rests: UnsafePointer<Double>, tables: PeakCatcherTableNumbers,
                         into left: UnsafeMutablePointer<Float>, _ right: UnsafeMutablePointer<Float>) {
         let n = min(max(count, 0), capacity), l = lookAhead, l2 = lastStage
         let threshold = settings.threshold, floor = settings.floor
         let total = latency
         let curve = tables.curve
         let colouring = settings.colour > 0 && curve != nil
-        let rows = tables.gainTable.rows
+        let rows = min(tables.gainTable.rows, maxRows)
+        var restsAtNothing = true
+        for row in 0..<rows where tables.gainTable.ask(row, 0) != 0 { restsAtNothing = false }
         let glues = settings.knee > 0
         let sharedSlot = capacity, lastSlot = capacity + 1
         for index in 0..<(capacity + 2) { deepest[index] = 0 }
@@ -372,7 +372,8 @@ extension PeakCatcher {
     public static func render(_ streams: [[[Float]]], settings: PeakCatcherSettings, policy: [Double], rests: [Double], tables: PeakCatcherTables,
                               lookAhead: Int = 128, lastStage: Int = 64, block: Int = 512, position: Int = 0) -> (left: [Float], right: [Float], latency: Int, counts: [PeakCatcherCounts]) {
         let n = streams.count, frames = streams.first?.first?.count ?? 0
-        let catcher = PeakCatcher(capacity: max(n, 1), lookAhead: lookAhead, lastStage: lastStage, tables: tables)
+        let catcher = PeakCatcher(capacity: max(n, 1), lookAhead: lookAhead, lastStage: lastStage, maxRows: tables.gainTable.rows.count)
+        let numbers = tables.numbers
         defer { catcher.free() }
         var left = [Float](repeating: 0, count: frames), right = [Float](repeating: 0, count: frames)
         var planar = [Double](repeating: 0, count: 2 * max(n, 1) * block)
@@ -387,11 +388,11 @@ extension PeakCatcher {
             planar.withUnsafeBufferPointer { input in policy.withUnsafeBufferPointer { p in rests.withUnsafeBufferPointer { r in
                 left.withUnsafeMutableBufferPointer { l in right.withUnsafeMutableBufferPointer { o in
                     catcher.process(input.baseAddress!, stride: block, count: n, frames: count, position: position + done, settings, policy: p.baseAddress!, rests: r.baseAddress!,
-                                    into: l.baseAddress! + done, o.baseAddress! + done)
+                                    tables: numbers, into: l.baseAddress! + done, o.baseAddress! + done)
                 } }
             } } }
             done += count
         }
-        return (left, right, catcher.latency, (0..<n).map { catcher.counts[$0] } + [catcher.counts[catcher.capacity], catcher.counts[catcher.capacity + 1]])
+        return withExtendedLifetime(tables) { (left, right, catcher.latency, (0..<n).map { catcher.counts[$0] } + [catcher.counts[catcher.capacity], catcher.counts[catcher.capacity + 1]]) }
     }
 }
