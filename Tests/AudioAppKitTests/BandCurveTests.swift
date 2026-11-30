@@ -109,7 +109,8 @@ import Testing
         BandCurveDesign(layout: layout, sampleRate: rate, size: 8_192).filter(of: gains, into: &taps, taps: 2_048, fade: 256)
         // The click comes out as the filter itself, at once: no delay and no fade in.
         for index in 0..<2_048 { #expect(abs(left[index] - taps[index]) < 1e-6) }
-        #expect(Measure.peak(Array(left[2_048...])) == 0)
+        // Nothing past the filter's length, but for the rounding of the partitions' FFTs.
+        #expect(Measure.peak(Array(left[2_048...])) < 1e-9)
         #expect(left == right)
     }
 
