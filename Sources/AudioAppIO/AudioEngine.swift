@@ -60,6 +60,20 @@ public final class AudioEngine: @unchecked Sendable {
     private var sink: AVAudioSinkNode?
     private var core: EngineCore?
     private var started = false
+    /// What `start` was last given, kept so that the engine can open the device again when it changes.
+    private var render: Render?
+    private var observer: NSObjectProtocol?
+    /// Counts the device changes seen, so that a wait to try again gives way to a newer change.
+    private var change = 0
+
+    /// Called on the main queue after the output device or its format changed and the engine has opened it again, or
+    /// has given up trying: nil when sound is back, else what went wrong. Set it before `start`.
+    public var onDeviceChange: (@MainActor @Sendable (AudioEngineError?) -> Void)?
+
+    /// How many times the engine tries to open a device that has just changed, and how long it waits between tries: a
+    /// device that is still arriving (Bluetooth, say) has no format for a moment.
+    static let reopenTries = 8
+    static let reopenWait = 0.4
 
     public init(_ configuration: Configuration = Configuration()) {
         self.configuration = configuration
@@ -80,8 +94,52 @@ public final class AudioEngine: @unchecked Sendable {
 
     /// Opens the device and starts calling `render`. Throws if there is no device to play
     /// through or it cannot be started.
+    ///
+    /// When the device changes afterwards (the system's default output is switched, a device is unplugged, its rate
+    /// is changed), the system stops the engine; it is then opened again on the new device by itself, and
+    /// `onDeviceChange` says how that went. Call `start` and `stop` from the main thread.
     public func start(render: @escaping Render) throws {
         stop()
+        self.render = render
+        if observer == nil {
+            observer = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
+                self?.deviceChanged()
+            }
+        }
+        try open(render: render)
+    }
+
+    /// Opens the device again, as the engine does by itself when the system says the device changed (and stopped the
+    /// engine): a few tries while the new device has no format yet, then `onDeviceChange`. Does nothing when stopped.
+    /// Call it from the main thread.
+    public func deviceChanged() {
+        guard render != nil else { return }
+        change += 1
+        reopen(change: change, triesLeft: Self.reopenTries)
+    }
+
+    private func reopen(change: Int, triesLeft: Int) {
+        // A newer change, or a stop, has taken over.
+        guard change == self.change, let render else { return }
+        close()
+        do {
+            try open(render: render)
+            report(nil)
+        } catch {
+            let problem = error as? AudioEngineError ?? .cannotStart(error.localizedDescription)
+            guard triesLeft > 1 else { return report(problem) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.reopenWait) { [weak self] in
+                self?.reopen(change: change, triesLeft: triesLeft - 1)
+            }
+        }
+    }
+
+    private func report(_ problem: AudioEngineError?) {
+        guard let onDeviceChange else { return }
+        MainActor.assumeIsolated { onDeviceChange(problem) }
+    }
+
+    private func open(render: @escaping Render) throws {
         #if os(macOS)
         if let device = configuration.outputDevice, let unit = engine.outputNode.audioUnit {
             var id = device.id
@@ -111,6 +169,9 @@ public final class AudioEngine: @unchecked Sendable {
         }
         engine.attach(source)
         engine.connect(source, to: converting ? engine.mainMixerNode : engine.outputNode, format: rendering)
+        // The mixer feeds the output in the device's format as it is now: after a change of device the connection the
+        // engine made for the old one no longer fits.
+        if converting { engine.connect(engine.mainMixerNode, to: engine.outputNode, format: hardware) }
 
         if configuration.inputChannels > 0 {
             let inputFormat = engine.inputNode.outputFormat(forBus: 0)
@@ -149,6 +210,15 @@ public final class AudioEngine: @unchecked Sendable {
     }
 
     public func stop() {
+        render = nil
+        change += 1
+        if let observer { NotificationCenter.default.removeObserver(observer) }
+        observer = nil
+        close()
+    }
+
+    /// Stops the engine and takes its nodes off, keeping what `start` was given.
+    private func close() {
         guard started else { return }
         engine.stop()
         if let source { engine.detach(source) }

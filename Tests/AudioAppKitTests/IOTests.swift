@@ -432,6 +432,40 @@ private let integerCases: [IntegerCase] = [
         #expect(frames.load(ordering: .relaxed) == after)
     }
 
+    @Test func theEngineOpensTheDeviceAgainWhenItChanges() async throws {
+        // Silent, as above. The system stops an engine whose device changed; what the engine does then is run here by hand.
+        guard DeviceList.defaultOutput != nil else { return }
+        var configuration = AudioEngine.Configuration()
+        configuration.sampleRate = 44_100
+        let engine = AudioEngine(configuration)
+        let frames = Atomic<Int>(0), reports = Atomic<Int>(0), problems = Atomic<Int>(0)
+        engine.onDeviceChange = { problem in
+            reports.wrappingAdd(1, ordering: .relaxed)
+            if problem != nil { problems.wrappingAdd(1, ordering: .relaxed) }
+        }
+        let started = await MainActor.run { () -> Bool in
+            do {
+                try engine.start { _, output, _ in frames.wrappingAdd(output.frameCount, ordering: .relaxed) }
+                return true
+            } catch { return false }
+        }
+        guard started else { return }
+        for round in 1...3 {
+            await MainActor.run { engine.deviceChanged() }
+            #expect(engine.isRunning)
+            #expect(reports.load(ordering: .relaxed) == round && problems.load(ordering: .relaxed) == 0)
+            let before = frames.load(ordering: .relaxed), deadline = Date().addingTimeInterval(3)
+            while frames.load(ordering: .relaxed) < before + 4_800, Date() < deadline { usleep(5_000) }
+            #expect(frames.load(ordering: .relaxed) >= before + 4_800)
+        }
+        // Stopped, a change is left alone.
+        await MainActor.run {
+            engine.stop()
+            engine.deviceChanged()
+        }
+        #expect(!engine.isRunning && reports.load(ordering: .relaxed) == 3)
+    }
+
     @Test func theEngineRendersAtARateTheAppChooses() throws {
         // Silent, as above. A rate no common device runs at, so the system must convert.
         guard DeviceList.defaultOutput != nil else { return }
