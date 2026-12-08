@@ -374,8 +374,41 @@ public struct CompressorCharacter: Codable, Equatable, Sendable {
     @_noAllocation @_noLocks
     @inlinable public mutating func process(_ left: UnsafeMutablePointer<Float>, _ right: UnsafeMutablePointer<Float>, stereo: Bool, frames: Int,
                                             _ settings: Settings) -> Reading? {
+        var at = 0
+        return process(left, right, stereo: stereo, frames: frames, settings, ahead: nil, length: 0, at: &at)
+    }
+
+    /// Compresses a block in place with look-ahead: the signal comes out `length` samples late and the gain is not
+    /// delayed with it, so the gain a sample takes is the one worked out from the signal `length` samples after it.
+    /// A strike is then turned down with the body that follows it, however slow the detector. The signal is delayed
+    /// whether or not the compressor is switched in, so it is always exactly `length` samples late.
+    /// - Parameters:
+    ///   - right: the same memory as `left` for a mono signal.
+    ///   - line: the delay line, kept between blocks: `length` samples for the left and `length` after them for the
+    ///     right. Zeroed, it holds silence. Nil for no look-ahead: `process` without it.
+    ///   - at: where the line has got to, kept between blocks; 0 for a line just zeroed.
+    /// - Returns: what it did, or nil when it is switched out and has faded out: the block is then only delayed.
+    @_noAllocation @_noLocks
+    @inlinable public mutating func process(_ left: UnsafeMutablePointer<Float>, _ right: UnsafeMutablePointer<Float>, stereo: Bool, frames: Int,
+                                            _ settings: Settings, ahead line: UnsafeMutablePointer<Float>?, length: Int, at: inout Int) -> Reading? {
         mix.set(settings.mix)
-        guard mix.isRamping || settings.mix != 0 else { return nil }
+        guard mix.isRamping || settings.mix != 0 else {
+            if let line, length > 0 {
+                for frame in 0..<frames {
+                    let held = line[at]
+                    line[at] = left[frame]
+                    left[frame] = held
+                    if stereo {
+                        let held = line[length + at]
+                        line[length + at] = right[frame]
+                        right[frame] = held
+                    }
+                    at += 1
+                    if at == length { at = 0 }
+                }
+            }
+            return nil
+        }
         makeup.set(settings.makeupDB)
         let detector = settings.detector, movement = settings.movement, threshold = settings.thresholdDB
         // The colour: skipped altogether for a character with none, or with the tone at nothing.
@@ -390,9 +423,23 @@ public struct CompressorCharacter: Codable, Equatable, Sendable {
         var highest: Float = -200, deepest: Float = 0
         // The make-up factor for the coloured path, kept while make-up and mix hold still so `exp` runs once per change.
         var liftMakeup = Float.nan, liftMix = Float.nan, liftHeld: Float = 0
+        let line = length > 0 ? line : nil
         for frame in 0..<frames {
-            let l = left[frame], r = right[frame]
+            var l = left[frame], r = right[frame]
             let level = detector.levelDB(l, r, stereo: stereo, power: &power)
+            // With look-ahead, what the gain is put on is the signal of `length` samples ago.
+            if let line {
+                let now = l
+                l = line[at]
+                line[at] = now
+                if stereo {
+                    let now = r
+                    r = line[length + at]
+                    line[length + at] = now
+                }
+                at += 1
+                if at == length { at = 0 }
+            }
             let reduction = movement.step(levelDB: level, thresholdDB: threshold, fast: &fast, slow: &slow)
             // Decibels to a factor; the glide on `mix` is what switches the compressor in and out.
             let makeup = self.makeup.next(), mix = self.mix.next()
